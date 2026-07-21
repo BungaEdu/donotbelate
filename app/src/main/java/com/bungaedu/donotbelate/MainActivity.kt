@@ -10,22 +10,22 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import com.bungaedu.donotbelate.data.repository.TimerStateRepository
-import com.bungaedu.donotbelate.logic.NotificationHelper
 import com.bungaedu.donotbelate.logic.TtsManager
 import com.bungaedu.donotbelate.presentation.screens.MainScreen
 import com.bungaedu.donotbelate.presentation.theme.MyAppTheme
+import com.bungaedu.donotbelate.service.DuranteService
+import com.bungaedu.donotbelate.service.HastaService
 import com.bungaedu.donotbelate.utils.isServiceRunning
-import org.koin.android.ext.android.inject
 import com.google.android.gms.tasks.Task
 import com.google.android.play.core.appupdate.AppUpdateInfo
 import com.google.android.play.core.appupdate.AppUpdateManagerFactory
 import com.google.android.play.core.install.model.AppUpdateType.IMMEDIATE
 import com.google.android.play.core.install.model.UpdateAvailability
+import org.koin.android.ext.android.inject
 
 private const val TAG = "*MainActivity"
 
 class MainActivity : ComponentActivity() {
-    //TODO inyectar bien, ver si esto es buena práctica
     private val ttsManager: TtsManager by inject()
     private val updateManager by lazy { AppUpdateManagerFactory.create(this) }
     private val REQUEST_CODE_UPDATE = 1001
@@ -33,45 +33,62 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
         Log.d(TAG, "onCreate")
 
-        // Crear canal de notificación y inicializar TTS
-        NotificationHelper.createNotificationChannel(this)
+        // El canal de notificaciones ya se crea una única vez en DoNotBeLateApplication.
         ttsManager.init(this)
 
-        // Cargar la UI Compose
+        // ANTES: había un setContent { setContent { ... } } anidado (copy-paste). Se elimina el duplicado.
         setContent {
-            setContent {
-                MyAppTheme {
-                    val isRunning by repo.isRunningServiceDuranteFlow().collectAsState(initial = false)
+            MyAppTheme {
+                val isRunningDurante by repo.isRunningServiceDuranteFlow().collectAsState(initial = false)
+                val isRunningHasta by repo.isRunningServiceHastaFlow().collectAsState(initial = false)
 
-                    LaunchedEffect(isRunning) {
-                        Log.d(TAG, "Servicio corriendo (DataStore): $isRunning")
-                        val runningReal = isServiceRunning(this@MainActivity)
-                        Log.d(TAG, "¿Servicio realmente activo?: $runningReal")
-
-                        when {
-                            !runningReal && isRunning -> {
-                                Log.w(TAG, "⚠️ Corrigiendo isRunning fantasma en DataStore (poner false)")
-                                repo.setIsRunningServiceDurante(false)
-                            }
-                            runningReal && !isRunning -> {
-                                Log.w(TAG, "⚠️ Corrigiendo isRunning faltante en DataStore (poner true)")
-                                repo.setIsRunningServiceDurante(true)
-                            }
-                            else -> {
-                                Log.d(TAG, "✅ Información consistente: estado servicio e info DataStore igual")
-                            }
-                        }
-                    }
-
-
-                    MainScreen()
+                // ANTES: solo se reconciliaba isRunningServiceDurante. HastaService nunca
+                // se corregía si el DataStore quedaba desincronizado con la realidad.
+                LaunchedEffect(isRunningDurante) {
+                    reconcile(
+                        label = "Durante",
+                        dataStoreValue = isRunningDurante,
+                        realValue = isServiceRunning(this@MainActivity, DuranteService::class.java),
+                        onCorrect = { repo.setIsRunningServiceDurante(it) }
+                    )
                 }
+
+                LaunchedEffect(isRunningHasta) {
+                    reconcile(
+                        label = "Hasta",
+                        dataStoreValue = isRunningHasta,
+                        realValue = isServiceRunning(this@MainActivity, HastaService::class.java),
+                        onCorrect = { repo.setIsRunningServiceHasta(it) }
+                    )
+                }
+
+                MainScreen()
             }
         }
+
         checkForUpdates()
+    }
+
+    private suspend fun reconcile(
+        label: String,
+        dataStoreValue: Boolean,
+        realValue: Boolean,
+        onCorrect: suspend (Boolean) -> Unit
+    ) {
+        Log.d(TAG, "[$label] Servicio corriendo (DataStore): $dataStoreValue, real: $realValue")
+        when {
+            !realValue && dataStoreValue -> {
+                Log.w(TAG, "⚠️ [$label] Corrigiendo isRunning fantasma en DataStore (poner false)")
+                onCorrect(false)
+            }
+            realValue && !dataStoreValue -> {
+                Log.w(TAG, "⚠️ [$label] Corrigiendo isRunning faltante en DataStore (poner true)")
+                onCorrect(true)
+            }
+            else -> Log.d(TAG, "✅ [$label] Información consistente: estado servicio e info DataStore igual")
+        }
     }
 
     private fun checkForUpdates() {

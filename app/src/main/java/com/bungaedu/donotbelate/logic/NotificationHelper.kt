@@ -13,52 +13,55 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.bungaedu.donotbelate.R
 
+/**
+ * Único punto donde se define el canal de notificaciones "timer_channel".
+ *
+ * ANTES: existían dos funciones que creaban el MISMO canal con configuración distinta
+ * (`createNotificationChannel`, llamada desde MainActivity.onCreate, con IMPORTANCE_HIGH;
+ * y `ensureChannel`, llamada desde los servicios, con IMPORTANCE_LOW y sonido desactivado).
+ * Android solo aplica la configuración de un canal la primera vez que se crea, así que el
+ * comportamiento real (si suena, si es heads-up) dependía de cuál se ejecutara antes.
+ * Ahora solo hay una función, `ensureChannel`, e `channelCreated` evita crearlo dos veces.
+ */
 @SuppressLint("MissingPermission") // Recuerda pedir el permiso de notificaciones en Android 13+
 object NotificationHelper {
     private const val TAG = "*NotificationHelper"
     private const val CHANNEL_ID = "timer_channel"
     private const val CHANNEL_NAME = "Temporizador"
-    private const val CHANNEL_DESCRIPTION = "Avisos periódicos del temporizador"
-    private const val TIMER_NOTIFICATION_ID = 100
-    private const val FINAL_NOTIFICATION_ID = 999
+    private const val CHANNEL_DESCRIPTION = "Avisos periódicos del temporizador de DoNotBeLate"
 
-    fun createNotificationChannel(context: Context) {
+    @Volatile
+    private var channelCreated = false
+
+    /**
+     * Crea el canal de notificaciones si hace falta (Android 8+). Idempotente:
+     * se llama una vez desde DoNotBeLateApplication, y también (defensivamente,
+     * por si algún día un Service arranca sin pasar por Application) desde BaseTimerService.
+     */
+    @Synchronized
+    fun ensureChannel(context: Context) {
+        if (channelCreated) return
+
         val channel = NotificationChannel(
             CHANNEL_ID,
             CHANNEL_NAME,
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
             description = CHANNEL_DESCRIPTION
+            enableLights(true)
+            lightColor = Color.BLUE
+            setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
 
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         manager.createNotificationChannel(channel)
-        Log.d(TAG, "Notificación creada")
+        channelCreated = true
+        Log.d(TAG, "Canal de notificaciones creado")
     }
 
     /**
-     * Crea el canal de notificaciones si hace falta (Android 8+).
-     * Se puede llamar tantas veces como quieras; es idempotente.
-     */
-    fun ensureChannel(context: Context) {
-        val importance = NotificationManager.IMPORTANCE_LOW
-        val channel = NotificationChannel(CHANNEL_ID, CHANNEL_NAME, importance).apply {
-            description = "CHANNEL_DESC"
-            enableLights(false)
-            enableVibration(false)
-            setShowBadge(false)
-            // Si quieres que no haga ruido:
-            setSound(null, null)
-            lightColor = Color.BLUE
-            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-        }
-
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(channel)
-    }
-
-    /**
-     * Construye una notificación completa con botón para cancelar (detener el temporizador).
+     * Construye una notificación completa (título, contenido, tap para abrir la app).
      */
     private fun buildNotification(
         context: Context,
@@ -66,21 +69,20 @@ object NotificationHelper {
         content: String,
         isOngoing: Boolean
     ): Notification {
-        // Intent para traer la app tal cual esté (si hay task) o abrirla normal (si no)
         val launchIntent = context.packageManager
             .getLaunchIntentForPackage(context.packageName)
             ?.apply {
                 addFlags(
-                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or // trae al frente si existe
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP or       // evita recrear si ya está arriba
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP           // limpia duplicados si los hubiera
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP
                 )
             }
 
         val contentPendingIntent = PendingIntent.getActivity(
             context,
             0,
-            launchIntent, // puede ser null solo en casos raros; en la práctica no lo es
+            launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -97,42 +99,54 @@ object NotificationHelper {
     }
 
     /**
-     * Construye la notificación que se usará en segundo plano (para startForeground).
+     * Notificación inicial obligatoria para `startForeground()` (debe postearse en <5s).
      */
-    fun buildForegroundNotification(context: Context, title: String, content: String) =
-        buildNotification(context, title, content, true)
+    fun buildForegroundNotification(context: Context, title: String, content: String): Notification =
+        buildNotification(context, title, content, isOngoing = true)
 
     /**
-     * Actualiza la notificación en cualquier momento (por ejemplo, "quedan X minutos").
+     * Actualiza la notificación "en curso" de UN temporizador concreto.
+     *
+     * IMPORTANTE: [notificationId] debe ser el MISMO id usado en `startForeground()` de ese
+     * servicio. Antes HastaService arrancaba `startForeground(200, ...)` pero luego actualizaba
+     * siempre con un id fijo interno (100, el de Durante) — resultado: la notificación "Iniciando…"
+     * con id 200 se quedaba huérfana para siempre, y el usuario veía dos notificaciones a la vez.
      */
     fun updateNotification(
-        context: Context, title: String, content: String,
+        context: Context,
+        notificationId: Int,
+        title: String,
+        content: String,
         isOngoing: Boolean
     ) {
         val n = buildNotification(context, title, content, isOngoing)
-        NotificationManagerCompat.from(context).notify(TIMER_NOTIFICATION_ID, n)
+        NotificationManagerCompat.from(context).notify(notificationId, n)
     }
 
-    fun showFinalNotification(context: Context, title: String, content: String) {
+    /**
+     * Notificación final (temporizador terminado). Cada servicio debe usar un
+     * [notificationId] distinto al de su notificación "en curso" para no pisarla.
+     */
+    fun showFinalNotification(context: Context, notificationId: Int, title: String, content: String) {
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(content)
             .setSmallIcon(R.mipmap.ic_launcher_foreground)
-            .setAutoCancel(true) // el usuario la puede quitar manualmente
+            .setAutoCancel(true)
             .build()
 
-        NotificationManagerCompat.from(context).notify(FINAL_NOTIFICATION_ID, notification)
+        NotificationManagerCompat.from(context).notify(notificationId, notification)
     }
 
     /**
-     * Cancela solo la notificación en curso (foreground).
+     * Cancela solo la notificación "en curso" de un temporizador concreto.
      */
-    fun cancelOngoing(context: Context) {
-        NotificationManagerCompat.from(context).cancel(TIMER_NOTIFICATION_ID)
+    fun cancelOngoing(context: Context, notificationId: Int) {
+        NotificationManagerCompat.from(context).cancel(notificationId)
     }
 
     /**
-     * Cancela todas las notificaciones activas (útil al detener el temporizador).
+     * Cancela todas las notificaciones activas de la app.
      */
     fun cancelAll(context: Context) {
         NotificationManagerCompat.from(context).cancelAll()
